@@ -14,6 +14,8 @@ Owncast instance의 live 상태와 HLS manifest를 Integrated Recorder에 연결
 
 입력은 Owncast instance base URL입니다. Resolve는 query/fragment를 제거하고 `/hls/stream.m3u8`을 가리킵니다. Watch와 metadata는 같은 instance path의 `/api/status`를 조회합니다.
 
+Resolve와 live Watch 결과에는 선택적 `integrated_recorder_public_v1` 공개 projection이 포함됩니다. 인스턴스 구분용 `channel_id`와 `channel_name`은 manifest의 scheme, host, effective port, path를 정규화한 뒤 scoped SHA-256으로 계산합니다. 기본 포트와 host 대소문자는 합쳐지고 경로 대소문자, scheme, 비기본 포트는 구분됩니다. 이름에는 해시만 들어가며 instance URL, host, path, 입력 query, cookie 또는 owner/person 정보는 공개하지 않습니다. Resolve는 이 값을 계산하기 위해 추가 네트워크 요청을 보내지 않습니다. Owncast가 제공하는 `lastConnectTime`이 있을 때만 기존 Watch session reference를 설정합니다.
+
 - `online: false`는 정상적인 offline 상태입니다. 네트워크, HTTP, malformed response 오류는 offline으로 숨기지 않습니다.
 - Live 결과에는 HLS media source, title, `lastConnectTime` session reference 및 해석된 시작 시간이 포함됩니다.
 - 알려진 빈 `streamTitle`은 빈 metadata title로 유지합니다.

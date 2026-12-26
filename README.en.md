@@ -14,6 +14,8 @@ This plugin maps Owncast instance URL and API semantics to the Adapter Protocol'
 
 The input is an Owncast instance base URL. Resolve removes its query and fragment and points to `/hls/stream.m3u8`. Watch and metadata query `/api/status` under the same instance path.
 
+Resolve and live Watch results include the optional `integrated_recorder_public_v1` public projection. Its `channel_id` and `channel_name` identify an instance with a scoped SHA-256 derived from the normalized manifest scheme, host, effective port, and path. Host case and default ports are normalized. Path case, scheme, and non-default ports remain distinct. The label contains only the hash. The projection exposes no instance URL, host, path, input query, cookie, or owner/person information. Resolve makes no extra network request to calculate it. The existing Watch session reference is set only when Owncast provides `lastConnectTime`.
+
 - A valid `online: false` response is an offline observation. Network, HTTP, and malformed-response failures remain errors.
 - Live results include an HLS media source, title, `lastConnectTime` session reference, and parsed start time.
 - A known empty `streamTitle` is preserved as an empty metadata title.

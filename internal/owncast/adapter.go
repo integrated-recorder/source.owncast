@@ -2,11 +2,13 @@ package owncast
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -16,12 +18,13 @@ import (
 )
 
 const (
-	StreamPath     = "/hls/stream.m3u8"
-	statusPath     = "/api/status"
-	maxStatusBytes = 64 << 10
-	maxInputBytes  = 4 << 10
-	maxURLBytes    = 2 << 10
-	requestTimeout = 8 * time.Second
+	StreamPath        = "/hls/stream.m3u8"
+	publicMetadataKey = "integrated_recorder_public_v1"
+	statusPath        = "/api/status"
+	maxStatusBytes    = 64 << 10
+	maxInputBytes     = 4 << 10
+	maxURLBytes       = 2 << 10
+	requestTimeout    = 8 * time.Second
 )
 
 // version is set from the release tag by the release workflow. Local builds
@@ -71,7 +74,11 @@ func (p *Plugin) Resolve(ctx context.Context, params protocol.ResolveParams) (pr
 	if err != nil {
 		return protocol.ResolveResult{}, adapter.Error("invalid_input", "input must include a valid Owncast instance URL")
 	}
-	return protocol.ResolveResult{Media: protocol.MediaSource{Type: "hls", ManifestURL: manifest}}, nil
+	media, err := owncastMediaSource(manifest)
+	if err != nil {
+		return protocol.ResolveResult{}, err
+	}
+	return protocol.ResolveResult{Media: media}, nil
 }
 
 func (p *Plugin) WatchCheck(ctx context.Context, params protocol.WatchCheckParams) (protocol.WatchCheckResult, error) {
@@ -97,7 +104,11 @@ func (p *Plugin) WatchCheck(ctx context.Context, params protocol.WatchCheckParam
 	if !*status.Online {
 		return protocol.WatchCheckResult{State: "offline"}, nil
 	}
-	result := protocol.WatchCheckResult{State: "live", Media: &protocol.MediaSource{Type: "hls", ManifestURL: manifest}}
+	media, err := owncastMediaSource(manifest)
+	if err != nil {
+		return protocol.WatchCheckResult{}, err
+	}
+	result := protocol.WatchCheckResult{State: "live", Media: &media}
 	// Keep a malformed optional status title from blocking an otherwise valid
 	// live observation. Metadata polling validates title strictly.
 	if status.StreamTitle != nil && validMetadataText(status.StreamTitle) {
@@ -120,6 +131,57 @@ func (p *Plugin) WatchCheck(ctx context.Context, params protocol.WatchCheckParam
 		return protocol.WatchCheckResult{}, fmt.Errorf("status response is invalid")
 	}
 	return result, nil
+}
+
+// owncastMediaSource attaches the opt-in public projection used by Core to
+// group captures from one instance. The scoped hash contains only the
+// canonical manifest origin and path. It never includes query data or input.
+func owncastMediaSource(manifest string) (protocol.MediaSource, error) {
+	channelID, label, err := owncastInstanceIdentity(manifest)
+	if err != nil {
+		return protocol.MediaSource{}, fmt.Errorf("invalid source URL")
+	}
+	metadata, err := json.Marshal(map[string]any{
+		publicMetadataKey: map[string]string{"channel_id": channelID, "channel_name": label},
+	})
+	if err != nil {
+		return protocol.MediaSource{}, fmt.Errorf("source metadata could not be encoded")
+	}
+	return protocol.MediaSource{Type: "hls", ManifestURL: manifest, Metadata: metadata}, nil
+}
+
+func owncastInstanceIdentity(manifest string) (channelID, label string, err error) {
+	u, err := url.Parse(manifest)
+	if err != nil || u == nil || validateOwncastURL(manifest) != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", "", fmt.Errorf("invalid manifest URL")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	port := u.Port()
+	if port != "" {
+		portNumber, parseErr := strconv.Atoi(port)
+		if parseErr != nil {
+			return "", "", fmt.Errorf("invalid manifest URL port")
+		}
+		port = strconv.Itoa(portNumber)
+		if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+			port = ""
+		}
+	}
+	if strings.Contains(host, ":") { // IPv6 literals need brackets when an explicit port follows.
+		host = "[" + host + "]"
+	}
+	if port != "" {
+		host += ":" + port
+	}
+	path := u.EscapedPath()
+	if path == "" {
+		path = "/"
+	}
+	canonical := scheme + "://" + host + path
+	digest := sha256.Sum256([]byte("integrated-recorder:owncast-instance:v1\x00" + canonical))
+	fullHash := fmt.Sprintf("%x", digest[:])
+	return "owncast_" + fullHash, "Owncast instance " + fullHash, nil
 }
 
 func (p *Plugin) Metadata(ctx context.Context, params protocol.MetadataParams) (protocol.MetadataResult, error) {

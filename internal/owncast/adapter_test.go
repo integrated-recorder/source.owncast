@@ -67,14 +67,105 @@ func TestDescriptorIsProtocolV1Owncast(t *testing.T) {
 }
 
 func TestResolveReturnsHLSMedia(t *testing.T) {
-	got, err := New().Resolve(context.Background(), protocol.ResolveParams{Input: json.RawMessage(`{"source_url":"https://live.example/base?token=ignored#fragment"}`)})
+	requests := 0
+	plugin := newWithDependencies(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		requests++
+		return nil, errors.New("unexpected request")
+	})}, func(context.Context, string) error { return errors.New("unexpected validation") })
+	got, err := plugin.Resolve(context.Background(), protocol.ResolveParams{Input: json.RawMessage(`{"source_url":"https://live.example/base?token=ignored#fragment"}`)})
 	if err != nil || got.Media.Type != "hls" || got.Media.ManifestURL != "https://live.example/base"+StreamPath {
 		t.Fatalf("resolve = %#v, %v", got, err)
 	}
+	if requests != 0 {
+		t.Fatalf("Resolve made %d network requests", requests)
+	}
+	assertOwncastPublicMetadata(t, got.Media, "https://live.example/base"+StreamPath)
 	_, err = New().Resolve(context.Background(), protocol.ResolveParams{Input: json.RawMessage(`{"source_url":"file:///etc/passwd"}`)})
 	var operationErr *adapter.OperationError
 	if !errors.As(err, &operationErr) || operationErr.Code != "invalid_input" {
 		t.Fatalf("invalid resolve error = %#v", err)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) { return f(request) }
+
+func TestOwncastInstanceIdentityCanonicalizationAndTenantBoundaries(t *testing.T) {
+	base := "https://LIVE.Example:443/Private/Case" + StreamPath
+	variants := []string{
+		"https://live.example/Private/Case" + StreamPath,
+		"https://live.example.:0443/Private/Case" + StreamPath,
+	}
+	wantID, wantLabel, err := owncastInstanceIdentity(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wantID != "owncast_"+strings.TrimPrefix(wantLabel, "Owncast instance ") || len(wantLabel) != len("Owncast instance ")+64 {
+		t.Fatalf("identity = %q / %q", wantID, wantLabel)
+	}
+	for _, variant := range variants {
+		id, label, err := owncastInstanceIdentity(variant)
+		if err != nil || id != wantID || label != wantLabel {
+			t.Errorf("canonical variant %q = %q / %q / %v, want %q / %q", variant, id, label, err, wantID, wantLabel)
+		}
+	}
+	for _, tenant := range []string{
+		"http://live.example/Private/Case" + StreamPath,
+		"https://live.example/Private/case" + StreamPath,
+		"https://live.example:444/Private/Case" + StreamPath,
+		"https://live.example/Other/Case" + StreamPath,
+	} {
+		id, _, err := owncastInstanceIdentity(tenant)
+		if err != nil || id == wantID {
+			t.Errorf("tenant variant %q identity = %q, %v", tenant, id, err)
+		}
+	}
+}
+
+func TestOwncastPublicMetadataContainsOnlyScopedInstanceProjection(t *testing.T) {
+	manifest := "https://private-host.example/private/Path" + StreamPath
+	media, err := owncastMediaSource(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertOwncastPublicMetadata(t, media, manifest)
+	encoded := string(media.Metadata)
+	for _, secret := range []string{"private-host.example", "/private/Path", "token-secret", "cookie-secret", "owner-name", "broadcast-id"} {
+		if strings.Contains(encoded, secret) {
+			t.Errorf("metadata leaked %q: %s", secret, encoded)
+		}
+	}
+	if strings.Contains(encoded, "session_ref") || strings.Contains(encoded, "started_at") {
+		t.Fatalf("Resolve projection invented session information: %s", encoded)
+	}
+	if strings.Contains(string(media.Metadata), manifest) {
+		t.Fatalf("metadata contains manifest URL: %s", media.Metadata)
+	}
+}
+
+func assertOwncastPublicMetadata(t *testing.T, media protocol.MediaSource, manifest string) {
+	t.Helper()
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(media.Metadata, &envelope); err != nil {
+		t.Fatalf("media metadata is not a JSON object: %q: %v", media.Metadata, err)
+	}
+	var projection struct {
+		ChannelID   string `json:"channel_id"`
+		ChannelName string `json:"channel_name"`
+		Title       string `json:"title"`
+		Category    string `json:"category"`
+		StartedAt   string `json:"started_at"`
+	}
+	if err := json.Unmarshal(envelope[publicMetadataKey], &projection); err != nil {
+		t.Fatalf("public projection missing or invalid: %s: %v", media.Metadata, err)
+	}
+	wantID, wantLabel, err := owncastInstanceIdentity(manifest)
+	if err != nil || projection.ChannelID != wantID || projection.ChannelName != wantLabel || projection.Title != "" || projection.Category != "" || projection.StartedAt != "" {
+		t.Fatalf("public projection = %#v, identity error=%v", projection, err)
+	}
+	if len(envelope) != 1 {
+		t.Fatalf("unexpected private or additional metadata: %s", media.Metadata)
 	}
 }
 
@@ -108,6 +199,20 @@ func TestWatchLiveStatusIncludesMediaTitleAndSessionStart(t *testing.T) {
 	if result.StartedAt.Location() != time.UTC || result.Title != "Broadcast title" {
 		t.Fatalf("live metadata = %#v", result)
 	}
+	assertOwncastPublicMetadata(t, *result.Media, server.URL+"/custom/base"+StreamPath)
+}
+
+func TestWatchDoesNotInventSessionReference(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"online":true,"streamTitle":"Live"}`)
+	}))
+	defer server.Close()
+	plugin := newWithDependencies(server.Client(), func(context.Context, string) error { return nil })
+	result, err := plugin.WatchCheck(context.Background(), protocol.WatchCheckParams{Input: json.RawMessage(`{"source_url":"` + server.URL + `/tenant"}`)})
+	if err != nil || result.State != "live" || result.SessionRef != "" || result.StartedAt != nil {
+		t.Fatalf("watch invented session reference: %#v, %v", result, err)
+	}
+	assertOwncastPublicMetadata(t, *result.Media, server.URL+"/tenant"+StreamPath)
 }
 
 func TestWatchOfflineOnlyForSuccessfulOfflineObservation(t *testing.T) {
